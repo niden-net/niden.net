@@ -361,6 +361,105 @@ $container->register(new InvoiceProvider());
 
 The `match` has no `default`. A type in the configuration that we do not know throws `UnhandledMatchError` the first time the application asks for the policy. It does not silently charge no fee.
 
+### The wiring with the Container
+
+If you use the new `Phalcon\Container\Container`, as in the [Decorator][decorator] and [Observer][observer] posts, autowiring builds the calculator, and lazy values read the settings from the environment. This version does not need a config service:
+
+```php
+namespace App\Providers;
+
+use App\Domain\Invoice\LateFee\FlatFee;
+use App\Domain\Invoice\LateFee\LateFeePolicy;
+use App\Domain\Invoice\LateFee\NoFee;
+use App\Domain\Invoice\LateFee\PercentFee;
+use App\Domain\Invoice\LateFeeCalculator;
+use Phalcon\Container\Resolver\Lazy\LazyFactory;
+use Phalcon\Contracts\Container\Service\Collection;
+use Phalcon\Contracts\Container\Service\Provider;
+use Phalcon\Time\Clock\ClockInterface;
+use Phalcon\Time\Clock\SystemClock;
+
+class InvoiceProvider implements Provider
+{
+    public function provide(Collection $services): void
+    {
+        /**
+         * One definition for each policy. A scalar does not autowire,
+         * so setArgument() gives it. The container reads the values from
+         * the environment when it builds the policy.
+         */
+        $services
+            ->set(FlatFee::class, FlatFee::class)
+            ->setArgument('amount', LazyFactory::env('LATE_FEE_AMOUNT', 'float'))
+            ->setArgument('graceDays', LazyFactory::envDefault('LATE_FEE_GRACE_DAYS', 0, 'int'))
+        ;
+        $services
+            ->set(PercentFee::class, PercentFee::class)
+            ->setArgument('percent', LazyFactory::env('LATE_FEE_PERCENT', 'float'))
+            ->setArgument('maximum', LazyFactory::env('LATE_FEE_MAXIMUM', 'float'))
+        ;
+
+        /**
+         * The only place in the application that selects the policy
+         */
+        $services->setParameter(
+            'lateFee.type',
+            LazyFactory::envDefault('LATE_FEE_TYPE', 'none')
+        );
+        $services->set(
+            LateFeePolicy::class,
+            static function (Collection $container): LateFeePolicy {
+                return match ($container->getParameter('lateFee.type')) {
+                    'flat'    => $container->get(FlatFee::class),
+                    'percent' => $container->get(PercentFee::class),
+                    'none'    => $container->get(NoFee::class),
+                };
+            }
+        );
+
+        $services->set(
+            ClockInterface::class,
+            static fn (): ClockInterface => SystemClock::fromUTC()
+        );
+
+        /**
+         * Autowiring gives the policy and the clock to the constructor
+         */
+        $services->set(LateFeeCalculator::class, LateFeeCalculator::class);
+    }
+}
+```
+
+and in the bootstrap:
+
+```php
+use App\Domain\Invoice\LateFeeCalculator;
+use App\Providers\InvoiceProvider;
+use Phalcon\Container\ContainerFactory;
+
+$container = (new ContainerFactory())
+    ->addProvider(new InvoiceProvider())
+    ->newContainer()
+;
+
+$calculator = $container->get(LateFeeCalculator::class);
+```
+
+The settings are in the environment of the PHP process. They can come from Docker, from the web server or from a `.env` loader:
+
+```bash
+LATE_FEE_TYPE=flat
+LATE_FEE_AMOUNT=25.00
+LATE_FEE_GRACE_DAYS=10
+```
+
+Four points about this wiring:
+
+1. **The selection is still in one place.** The closure on `LateFeePolicy` is the only code that knows the policies. A new policy is one definition and one line in the `match`. `LateFeeCalculator` does not change.
+2. **Only the selected policy is built.** The closure asks for one class. When the type is `flat`, the container does not build `PercentFee` and does not read its variables. A missing `LATE_FEE_PERCENT` fails only when the type is `percent`. Then the first request for the policy throws `EnvNotDefined`.
+3. **An interface needs a definition.** Autowiring finds `LateFeePolicy` and `ClockInterface` through their definitions. Without the definition for `ClockInterface`, `get()` throws `CannotResolveParameter`, because the container cannot create an interface. `NoFee` has no definition and no constructor arguments, so autowiring builds it.
+4. **A test changes the selection with one line.** The type is a parameter, so a test can call `setParameter('lateFee.type', 'percent')` on the container before the first `get()`.
+
 ### How do we use this in our code?
 
 ```php
