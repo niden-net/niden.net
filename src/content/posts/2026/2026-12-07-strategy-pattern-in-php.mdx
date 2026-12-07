@@ -1,0 +1,471 @@
+---
+title: Design Patterns - Strategy
+date: 2026-12-07T12:00:00.000Z
+tags:
+  - design patterns
+  - php
+  - programming
+  - series
+  - how-to
+  - strategy
+---
+Continuing the [design patterns in PHP][series] posts, we are going to focus today on the [Strategy pattern][strategy] and how we are using it in [Phalcon][phalcon]. In the [Adapter][adapter] post, we said that `Memory`, `NativeArray` and `Noop` are not adapters. They are implementations of the component interface (a Strategy). You have also used a strategy already: for the `OrderProcessor` of the [Gateway][gateway] post, `StripeGateway` and `PaypalGateway` are two strategies behind one interface, and in the [Registry][registry] post the customer selected one at checkout. Today we will look at the pattern itself.
+
+## The pattern in one paragraph
+
+A strategy is an object that holds one way to do a job. Many strategies implement the same interface, and each one does the job differently. The object that needs the job done (the context) holds one strategy and calls it through the interface. The context does not know which strategy it has. You select the strategy outside the context: in the wiring, from the configuration or at run time. The context does not change.
+
+## Why we use it
+
+- **No `if` chain for each variant.** Each algorithm is in its own class. A new algorithm is a new class, not a new branch in a method that already works.
+- **Select at run time.** The configuration, the customer or the environment selects the algorithm. The code that uses it stays the same.
+- **Easy to test.** Test each strategy on its own, with plain values. Test the context with a strategy that gives a known result.
+- **Control what the framework cannot know.** Phalcon cannot know how your models describe their columns, how your log lines must look or how your cache must serialize the data. It gives you an interface and a default, and you can give it a different strategy.
+
+## Where do we see this in Phalcon
+
+Everywhere a component lets you select how it does its job: the serializer of the cache, the formatter of the logger, the padding of the encryption, the engine of the view. Only one component uses the name: the models metadata.
+
+### `Phalcon\Mvc\Model\MetaData`
+
+Before a model can save, Phalcon must know the columns of its table: the names, the primary key, the identity column, the data types and the columns that accept `null`. The metadata service collects this data. How it collects the data is a strategy:
+
+- `Introspection` reads the description of the table from the database. This is the default.
+- `Annotations` reads the annotations on the properties of the model. It does not query the database.
+
+```php
+use Phalcon\Cache\AdapterFactory;
+use Phalcon\Mvc\Model\MetaData\Apcu;
+use Phalcon\Mvc\Model\MetaData\Strategy\Annotations;
+use Phalcon\Storage\SerializerFactory;
+
+$container->setShared(
+    'modelsMetadata',
+    function () {
+        $metadata = new Apcu(
+            new AdapterFactory(new SerializerFactory()),
+            [
+                'lifetime' => 86400,
+                'prefix'   => 'app-',
+            ]
+        );
+        $metadata->setStrategy(new Annotations());
+
+        return $metadata;
+    }
+);
+```
+
+and the model describes its columns:
+
+```php
+use Phalcon\Mvc\Model;
+
+class Invoices extends Model
+{
+    /**
+     * @Primary
+     * @Identity
+     * @Column(type='integer', nullable=false)
+     */
+    public $inv_id;
+
+    /**
+     * @Column(type='double', nullable=false)
+     */
+    public $inv_total;
+}
+```
+
+The interface has two methods. Both receive the model and the container:
+
+```php
+namespace Phalcon\Mvc\Model\MetaData\Strategy;
+
+interface StrategyInterface
+{
+    public function getColumnMaps(
+        ModelInterface $model,
+        DiInterface $container
+    ): array;
+
+    public function getMetaData(
+        ModelInterface $model,
+        DiInterface $container
+    ): array;
+}
+```
+
+You can write your own. For example, a strategy that reads the columns from a schema file that your migrations produce.
+
+### What happens inside
+
+`MetaData::getStrategy()` returns the strategy you set. When you set none, it creates `Introspection` the first time that it is called:
+
+```php
+public function getStrategy(): StrategyInterface
+{
+    if (null === $this->strategy) {
+        $this->strategy = new Introspection();
+    }
+
+    return $this->strategy;
+}
+```
+
+The strategy is the last of three sources. When a model needs its metadata, `initializeMetaData()` tries them in this order:
+
+1. **The cache.** The metadata adapter (`Apcu`, `Redis`, `Stream` or one of the others) reads the entry `meta-` plus the class name in lower case. If it finds an array, it stops here.
+2. **The model.** If the model has a `metaData()` method, the result of that method is the metadata.
+3. **The strategy.** Only when the first two give nothing, it calls `getMetaData($model, $container)` on the strategy.
+
+Then it writes the result to the cache. The column map follows the same path, with the `map-` prefix and without step 2. It only runs when the `orm.column_renaming` setting is on. Three points follow:
+
+1. **The strategy is the slow path.** `Introspection` asks the database if the table exists, and then asks for the description of its columns. With a cache adapter, that happens once for each model, not once for each request. The `Memory` adapter keeps nothing between requests, so it calls the strategy in every request.
+2. **The model can opt out.** A `metaData()` method wins over any strategy. One model can describe itself by hand, and the others use the strategy.
+3. **The context gives the strategy what it needs.** The strategy holds no model and no container. `MetaData` sends them with each call, so one strategy object serves every model.
+
+### `Phalcon\Time\Clock`
+
+The second example is small, and you will want it in your own code. Many components need the current time: the logger for the timestamp of a log item, the session guard of `Phalcon\Auth` for the expiry of the remember-me cookie, and the JWT validator for the default time of its checks. If each one calls `time()`, a test cannot control the time. So they ask a clock:
+
+```php
+namespace Phalcon\Time\Clock;
+
+interface ClockInterface
+{
+    public function now(): DateTimeImmutable;
+}
+```
+
+There are two strategies:
+
+- `SystemClock` returns the real time, in the time zone you give it. `SystemClock::fromUTC()` and `SystemClock::fromSystemTimezone()` create one for you.
+- `FrozenClock` returns the same time for every call, until you change it with `set()` or `adjust()`.
+
+```php
+use Phalcon\Logger\Adapter\Stream;
+use Phalcon\Logger\Logger;
+use Phalcon\Time\Clock\FrozenClock;
+
+$clock  = new FrozenClock(
+    new DateTimeImmutable('2026-12-07 09:00:00', new DateTimeZone('UTC'))
+);
+$logger = new Logger(
+    'invoices',
+    [
+        'main' => new Stream('/storage/logs/invoices.log'),
+    ],
+    new DateTimeZone('UTC'),
+    $clock
+);
+
+$logger->info('Invoice sent');  // logged at 09:00:00
+
+$clock->adjust('+1 hour');
+
+$logger->info('Invoice paid');  // logged at 10:00:00
+```
+
+The logger does not know that the time is frozen. It knows one interface.
+
+### Three ways to select a strategy
+
+Phalcon selects a strategy in three ways:
+
+1. **You give the object.** `MetaData::setStrategy()`, `setFormatter()` on a log adapter, the clock argument of the logger. The type of the argument is the interface, so any implementation works, also your own.
+2. **You give a name, and a factory builds the object.** The `defaultSerializer` option of a cache (`'json'`) and `Crypt::setPadding()` with a constant. A name is easy to keep in a configuration file. For your own class, add it to the factory: `SerializerFactory` and `PadFactory` accept an array of services in the constructor.
+3. **The data selects it.** The view keeps one engine for each file extension. For each template, it uses the first engine for which a file exists.
+
+## A worked example
+
+Back to our invoices. In the [Adapter][adapter] post, we sent a text message for an overdue invoice. Now we also want to charge a late fee. The rule for the fee is a business decision, and it changes: today it is a flat fee after a grace period, next year it can be a percent of the total. Some customers have a contract with no fee. The invoice now also has a `dueDate`, a `DateTimeImmutable` in UTC.
+
+### The contract
+
+```php
+namespace App\Domain\Invoice\LateFee;
+
+use App\Domain\Invoice\Invoice;
+
+interface LateFeePolicy
+{
+    /**
+     * Returns the late fee for an invoice that is overdue by the given
+     * number of days.
+     */
+    public function fee(Invoice $invoice, int $daysOverdue): float;
+}
+```
+
+The policy does not read the clock. The context calculates the days and gives them to the policy, the same as `MetaData` gives the model to its strategy. So a policy is a pure function of its arguments, and its test needs no dates.
+
+### The strategies
+
+A flat fee after a grace period:
+
+```php
+namespace App\Domain\Invoice\LateFee;
+
+use App\Domain\Invoice\Invoice;
+
+final class FlatFee implements LateFeePolicy
+{
+    public function __construct(
+        private float $amount,
+        private int $graceDays = 0
+    ) {
+    }
+
+    public function fee(Invoice $invoice, int $daysOverdue): float
+    {
+        return $daysOverdue > $this->graceDays ? $this->amount : 0.0;
+    }
+}
+```
+
+A percent of the total for each month that started, with a maximum:
+
+```php
+namespace App\Domain\Invoice\LateFee;
+
+use App\Domain\Invoice\Invoice;
+
+final class PercentFee implements LateFeePolicy
+{
+    public function __construct(
+        private float $percent,
+        private float $maximum
+    ) {
+    }
+
+    public function fee(Invoice $invoice, int $daysOverdue): float
+    {
+        $months = (int) ceil($daysOverdue / 30);
+        $fee    = $invoice->total * $this->percent / 100 * $months;
+
+        return round(min($fee, $this->maximum), 2);
+    }
+}
+```
+
+and no fee:
+
+```php
+namespace App\Domain\Invoice\LateFee;
+
+use App\Domain\Invoice\Invoice;
+
+final class NoFee implements LateFeePolicy
+{
+    public function fee(Invoice $invoice, int $daysOverdue): float
+    {
+        return 0.0;
+    }
+}
+```
+
+`NoFee` is a Null Object, the same as `Noop` in the Adapter post. The context never has to check for "no policy".
+
+### The context
+
+```php
+namespace App\Domain\Invoice;
+
+use App\Domain\Invoice\LateFee\LateFeePolicy;
+use Phalcon\Time\Clock\ClockInterface;
+
+final class LateFeeCalculator
+{
+    public function __construct(
+        private LateFeePolicy $policy,
+        private ClockInterface $clock
+    ) {
+    }
+
+    public function calculate(Invoice $invoice): float
+    {
+        $today = $this->clock->now()->setTime(0, 0);
+        $due   = $invoice->dueDate->setTime(0, 0);
+
+        if ($today <= $due) {
+            return 0.0;
+        }
+
+        return $this->policy->fee($invoice, (int) $due->diff($today)->days);
+    }
+}
+```
+
+The calculator has two strategies: the policy and the clock. It knows the rule that is the same for all policies (no fee before the due date), and it does not know which policy applies.
+
+### The wiring
+
+```php
+namespace App\Providers;
+
+use App\Domain\Invoice\LateFee\FlatFee;
+use App\Domain\Invoice\LateFee\LateFeePolicy;
+use App\Domain\Invoice\LateFee\NoFee;
+use App\Domain\Invoice\LateFee\PercentFee;
+use App\Domain\Invoice\LateFeeCalculator;
+use Phalcon\Di\DiInterface;
+use Phalcon\Di\ServiceProviderInterface;
+use Phalcon\Time\Clock\SystemClock;
+
+class InvoiceProvider implements ServiceProviderInterface
+{
+    public function register(DiInterface $container): void
+    {
+        $container->setShared(
+            LateFeePolicy::class,
+            function () use ($container) {
+                $config = $container->getShared('config');
+
+                /**
+                 * The only place in the application that selects
+                 * the policy
+                 */
+                return match ($config->path('invoices.lateFee.type', 'none')) {
+                    'flat'    => new FlatFee(
+                        (float) $config->path('invoices.lateFee.amount'),
+                        (int) $config->path('invoices.lateFee.graceDays', 0)
+                    ),
+                    'percent' => new PercentFee(
+                        (float) $config->path('invoices.lateFee.percent'),
+                        (float) $config->path('invoices.lateFee.maximum')
+                    ),
+                    'none'    => new NoFee(),
+                };
+            }
+        );
+
+        $container->setShared(
+            LateFeeCalculator::class,
+            function () use ($container) {
+                return new LateFeeCalculator(
+                    $container->getShared(LateFeePolicy::class),
+                    SystemClock::fromUTC()
+                );
+            }
+        );
+    }
+}
+```
+
+and in the bootstrap:
+
+```php
+$container->register(new InvoiceProvider());
+```
+
+The `match` has no `default`. A type in the configuration that we do not know throws `UnhandledMatchError` the first time the application asks for the policy. It does not silently charge no fee.
+
+### How do we use this in our code?
+
+```php
+$calculator = $container->getShared(LateFeeCalculator::class);
+$fee        = $calculator->calculate($invoice);
+```
+
+For an invoice of 1,200.00 that was due on 2026-11-01, on 2026-12-07 the invoice is 36 days overdue:
+
+| Policy | Configuration | Fee |
+|---|---|---|
+| `FlatFee` | 25.00, 10 days of grace | 25.00 |
+| `PercentFee` | 1.5 percent, maximum 100.00 | 36.00 (2 months) |
+| `NoFee` | | 0.00 |
+
+When the business moves from a flat fee to a percent, we change the configuration. The calculator does not change. The `OverdueReminder` from the Adapter post can receive the calculator in its constructor and add the fee to the text message. It does not know which policy applies either.
+
+When the policy depends on the contract of the customer, the selection moves from the provider to run time. Keep the policies in a registry, the same as the gateways in the [Registry][registry] post, and build the calculator with the policy of the customer.
+
+The tests are small. A policy needs no clock:
+
+```php
+$policy = new PercentFee(1.5, 100.00);
+
+$policy->fee($invoice, 36);   // 36.00
+$policy->fee($invoice, 200);  // 100.00, the maximum
+```
+
+The calculator gets a `FrozenClock`, so the test gives the same result on every day:
+
+```php
+$clock = new FrozenClock(
+    new DateTimeImmutable('2026-11-08', new DateTimeZone('UTC'))
+);
+
+$calculator = new LateFeeCalculator(new FlatFee(25.00, 10), $clock);
+
+$calculator->calculate($invoice);  // 0.00, 7 days is in the grace period
+
+$clock->adjust('+4 days');
+
+$calculator->calculate($invoice);  // 25.00, 11 days
+```
+
+## Rules and gotchas
+
+- **The metadata strategy runs only on a cache miss.** When you change from `Introspection` to `Annotations`, the old metadata stays in the cache, and the new strategy is not called. Clear the cache when you change the strategy. `reset()` clears the store for `Redis` and `Libmemcached`. For `Apcu` and `Stream`, it clears only the copy in memory: clear APCu, or delete the files in `metaDataDir`.
+- **The `metaData()` of a model wins.** When a model has this method, the strategy is not called for that model, and nothing tells you.
+- **A strategy that writes data is not free to change.** The entries that are in a cache now were written by the old serializer, and the new one cannot read them. The `redis_*` serializers of the Redis adapter let Redis serialize the data, so the bytes in the store are different from the bytes of the Phalcon serializers. `Crypt::decrypt()` removes the padding with the scheme that is set now, so a text that was encrypted with a different scheme does not decrypt correctly. Plan a migration, or clear the data.
+- **The defaults are not the same.** `MetaData` creates `Introspection`. The logger creates a `SystemClock` in the time zone of the logger, the session guard creates `SystemClock::fromUTC()`, and the JWT validator calls `time()`. When you give a clock to one component, the others still use their own. Give the same clock to all of them.
+- **`FrozenClock` is mutable.** `set()` and `adjust()` change the time for every object that holds the clock. That is what you want in a test. Do not register a `FrozenClock` in production.
+- **The view selects the engine for you.** For each template, the first registered extension with a file wins. When `index.volt` and `index.phtml` both exist, the order in `registerEngines()` decides. A `view:beforeRenderView` listener that returns `false` skips that engine, and the view tries the next one.
+- **The clock needs a recent version of cphalcon.** `Phalcon\Time\Clock` came in 5.13.0. The clock argument of the logger, the session guard and the JWT validator came in 5.15.0. The PHP version has all of them.
+
+## What it costs
+
+A strategy removes the `if` chain from the context. The chain does not disappear. **That is not free**:
+
+- **More classes.** One interface and one class for each algorithm. Our example has four files where one `match` in one method could do the job.
+- **The selection moves to a different place.** Something must still select the strategy: the provider, the configuration or a registry. `LateFeeCalculator` is easy to read, but to know which fee applies, you read the configuration.
+- **One interface must fit all.** The interface gives each strategy what the most demanding one needs. `StrategyInterface` gives the container to both strategies, and only `Annotations` uses it, to get the `annotations` service. Our `LateFeePolicy` receives the full invoice, and `FlatFee` uses only the days.
+- **A new need changes every strategy.** If one policy must also know the payment history of the customer, the interface changes, and every policy changes with it.
+
+Rule of thumb: when you have two variants that do not change, write the `if`. When a third variant comes, or when the configuration must select the variant, extract the strategy.
+
+## When not to reach for it
+
+- **Only a value changes.** A different amount is a constructor argument, not a new class. `FlatFee(25.00)` and `FlatFee(50.00)` are one strategy.
+- **There is only one algorithm.** If there is no second variant and no plan for one, write the code in place.
+- **You want to change what happens around a call.** That is a [decorator][decorator].
+- **You want a different interface.** That is an [adapter][adapter].
+- **Other code must react to what happened.** That is an [observer][observer]. A strategy does the job. An observer hears that the job was done.
+
+## Same shape, different intent
+
+Adapter, decorator and strategy all look the same in code: an interface and some classes that implement it. The difference is what each one is for:
+
+| | Adapter | Decorator | Strategy |
+|---|---|---|---|
+| Interface | Different from the class it wraps | The same as the object it wraps | The same for every algorithm |
+| What it holds | The object that does the work | The next object, with the same interface | Usually nothing, or its settings |
+| What changes | The shape of the calls | What happens around the call | The algorithm |
+| In Phalcon | `Session\Adapter\Redis` | `DataMapper\Pdo\Connection\Decorated` | `Mvc\Model\MetaData\Strategy\Annotations` |
+
+One class can have two roles. `StripeGateway` from the [Gateway][gateway] post is an adapter to the Stripe SDK, and for the `OrderProcessor` it is one of the strategies of `PaymentGatewayInterface`.
+
+## Elsewhere in the framework
+
+- `Phalcon\Storage\Serializer\*`: `Php`, `Json`, `Igbinary`, `Msgpack`, `Base64` and `None` implement `SerializerInterface`. The storage and cache adapters select one by name with the `defaultSerializer` option (`php` by default) through `SerializerFactory`, or take an object in the `serializer` option.
+- `Phalcon\Logger\Formatter\Line` and `Json`: each log adapter holds one formatter. `setFormatter()` changes it, and the default is `Line`.
+- `Phalcon\Encryption\Crypt\Padding\*`: `Pkcs7`, `Ansi`, `Iso10126`, `IsoIek`, `Space`, `Zero` and `Noop`. For a CBC cipher, `Crypt::setPadding()` selects one with a constant, and `PadFactory` changes the number to the class.
+- `setReader()` on the annotations adapters: `Reader` parses docblocks, and `AttributesReader` reads PHP attributes. The `Annotations` metadata strategy uses the reader of the `annotations` service, so it is a strategy inside a strategy.
+- `Phalcon\Paginator\Adapter\QueryBuilder` and `QueryBuilderCursor` take the same builder and use two algorithms. The first uses an offset and counts the rows. The second continues from the last value of a unique column, so a deep page is as fast as the first one, but there is no total count.
+- `Storage\Adapter\Memory`, `Translate\Adapter\NativeArray` and `Session\Adapter\Noop`, from the Adapter post, wrap nothing. They are implementations of the component interface, and `Noop` is a Null Object, the same as our `NoFee`.
+
+## Takeaway
+
+A strategy puts each way to do a job in its own class, behind one interface, and lets something outside the context select the class. Phalcon uses it for the models metadata, the clock, the serializers, the formatters, the padding and the view engines, and gives you a default for each one. Keep the strategies small and free of state, give them the data they need in each call, select them in one place, and clear the stored data when you change a strategy that wrote it.
+
+
+[adapter]: /post/adapter-pattern-in-php/
+[decorator]: /post/decorator-pattern-in-php/
+[gateway]: /post/gateway-pattern-in-php/
+[observer]: /post/observer-pattern-in-php/
+[phalcon]: https://phalcon.io
+[registry]: /post/registry-pattern-in-php/
+[series]: /post/design-patterns-in-php-series/
+[strategy]: https://en.wikipedia.org/wiki/Strategy_pattern
